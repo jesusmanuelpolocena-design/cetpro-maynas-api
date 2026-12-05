@@ -45,12 +45,28 @@ CREATE TABLE periodos (
 );
 
 -- 5. Tabla de turnos y vacantes (RF-09)
-nombre_turno VARCHAR(60) NOT NULL,
+CREATE TABLE secciones_turnos (
     id_turno INT AUTO_INCREMENT PRIMARY KEY,
     id_carrera INT NOT NULL,
     nombre_turno ENUM('Mañana (7:30 - 12:30)', 'Tarde (14:00 - 18:30)', 'Noche (18:30 - 21:30)') NOT NULL,
     vacantes INT NOT NULL DEFAULT 25,
     FOREIGN KEY (id_carrera) REFERENCES carreras(id_carrera) ON DELETE CASCADE
+);
+
+-- Solicitudes públicas previas a la creación de una cuenta
+CREATE TABLE solicitudes_inscripcion (
+    id_solicitud INT AUTO_INCREMENT PRIMARY KEY,
+    codigo_seguimiento VARCHAR(20) NOT NULL UNIQUE,
+    nombres VARCHAR(100) NOT NULL,
+    apellidos VARCHAR(100) NOT NULL,
+    correo VARCHAR(150) NOT NULL,
+    telefono VARCHAR(20) NOT NULL,
+    id_carrera INT NOT NULL,
+    id_turno INT NOT NULL,
+    estado ENUM('Recibida', 'En revisión', 'Observada', 'Aprobada', 'Rechazada') DEFAULT 'Recibida',
+    fecha_solicitud TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (id_carrera) REFERENCES carreras(id_carrera),
+    FOREIGN KEY (id_turno) REFERENCES secciones_turnos(id_turno)
 );
 
 -- 6. Tabla de matrículas (RF-10, RF-12, RF-13)
