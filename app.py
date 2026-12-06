@@ -2,6 +2,7 @@ from datetime import datetime
 import os
 import random
 import re
+import secrets
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import mysql.connector
@@ -9,23 +10,117 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
 
-# Permite el consumo público de la API desde el frontend publicado o local.
-CORS(app, resources={r"/api/*": {"origins": "*"}})
+# Habilita CORS para los dominios publicados del frontend y el entorno local.
+CORS(app, origins=[
+    "https://cetpro-maynas.netlify.app",
+    "https://cetpro-maynas-frontend.vercel.app",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500"
+])
 
 # Configuración de conexión a MySQL (usa variables de entorno si existen)
 DB_CONFIG = {
     'host': os.environ.get('DB_HOST', 'localhost'),
     'port': int(os.environ.get('DB_PORT', 3306)),
     'user': os.environ.get('DB_USER', 'root'),
-    'password': os.environ.get('DB_PASSWORD', ''),
+    'password': os.environ.get('DB_PASSWORD', 'COMPUTO27'),
     'database': os.environ.get('DB_NAME', 'cetpro_maynas'),
     'ssl_disabled': False,
     'connection_timeout': 10,
 }
 
+MODULOS_POR_CARRERA = {
+    1: [
+        "MÓDULO I: MANTENIMIENTO Y REPARACIÓN DE SISTEMAS INFORMÁTICOS Y DE SERVICIO FUNCIONAL.",
+        "MÓDULO II: CONTROL DE RIESGOS Y ADMINISTRACIÓN DE CENTRO DE PROCESAMIENTO DE DATOS (CPD)",
+        "MÓDULO III: DESARROLLO DE SISTEMAS DE TI Y BASE DE DATOS",
+        "MÓDULO IV: ADMINISTRACIÓN DE PLATAFORMAS TI",
+    ],
+    2: [
+        "MÓDULO I: ORGANIZACIÓN Y GESTIÓN DEL ÁREA DE COCINA",
+        "MÓDULO II: GESTIÓN DE INSUMOS DEL ÁREA DE COCINA",
+        "MÓDULO III: PREPARACIONES CULINARIAS",
+        "MÓDULO IV: SERVICIOS GASTRONÓMICOS",
+    ],
+    3: [
+        "MÓDULO I: CORTES, BARBERÍA, PEINADOS Y POSTIZOS",
+        "MÓDULO II: TRATAMIENTO CAPILAR, TINTURACIÓN, ONDULACIÓN Y LACEADO",
+        "MÓDULO III: MAQUILLAJE INTEGRAL",
+        "MÓDULO IV: MANICURE Y PEDICURE",
+    ],
+    4: [
+        "MÓDULO I: CONTROL DE CALIDAD DE LA PRODUCCIÓN DE PRENDAS DE VESTIR",
+        "MÓDULO II: TÉCNICAS DE TRAZADO, TENDIDO Y CORTE DE PRENDAS DE VESTIR.",
+        "MÓDULO III: TÉCNICAS DE CONFECCIÓN DE PRENDAS DE VESTIR",
+        "MÓDULO IV: TÉCNICAS DE PROCESO DE ACABADOS EN PRENDAS DE VESTIR",
+    ],
+    5: [
+        "MÓDULO I: DIBUJO DE PLANOS EN SOLDADURA",
+        "MÓDULO II: HABILITADO DE MATERIALES EN SOLDADURA",
+        "MÓDULO III: PROCESOS DE SOLDADURA I",
+        "MÓDULO IV: PROCESOS DE SOLDADURA II",
+    ],
+    6: [
+        "MÓDULO I: MANTENIMIENTO DE MOTORES DE COMBUSTIÓN INTERNA Y AFINAMIENTO DE MOTORES GASOLINEROS Y FULL INYECCIÓN",
+        "MÓDULO II: DIAGNÓSTICO Y MANTENIMIENTO DE SISTEMAS PRINCIPALES; ALIMENTACIÓN, REFRIGERACIÓN, LUBRICACIÓN, DISTRIBUCIÓN DEL MOTOR",
+        "MÓDULO III: MANTENIMIENTO DEL SISTEMA ELÉCTRICO CARGA ARRANQUE Y CIRCUITOS AUXILIARES ELÉCTRICOS",
+        "MÓDULO IV: MANTENIMIENTO Y REPARACIÓN DEL SISTEMA DE TRANSMISIÓN, SUSPENSIÓN, FRENO Y DIRECCIÓN.",
+    ],
+    7: [
+        "MÓDULO I: ACONDICIONAMIENTO, MEZCLADO Y TÉCNICAS DE BIOTECNOLOGÍA EN PRODUCTOS DE PANADERÍA Y PASTELERÍA",
+        "MÓDULO II: TÉCNICAS DE FORMADO, TRATAMIENTO TÉRMICO Y PRESENTACIÓN DE PRODUCTOS DE PANADERÍA Y PASTELERÍA",
+        "MÓDULO III: ACABADOS DE PRODUCTOS DE PANIFICACIÓN",
+        "MÓDULO IV: ENVASADO Y CONTROL DE CALIDAD DE PRODUCTOS DE PANIFICACIÓN INDUSTRIAL",
+    ],
+    8: [
+        "MÓDULO I: IMPLEMENTACIÓN Y OPERATIVIDAD DE SISTEMAS ELÉCTRICOS",
+        "MÓDULO II: INSTALACIÓN Y MANTENIMIENTO DE SISTEMAS ELÉCTRICOS Y ELECTRÓNICOS.",
+        "MÓDULO III: INSTALACIÓN Y MANTENIMIENTO DE SUMINISTRO ELÉCTRICO I",
+        "MÓDULO IV: INSTALACIÓN Y MANTENIMIENTO DE SUMINISTRO ELÉCTRICO I",
+    ],
+    9: [
+        "MÓDULO 1: PROCESOS DE CONTABILIDAD Y FINANZAS I.",
+        "MÓDULO 2: PROCESOS DE CONTABILIDAD Y FINANZAS II.",
+    ],
+    10: [
+        "MÓDULO 1: REDACCIÓN Y TRÁMITE DOCUMENTARIO",
+        "MÓDULO 2: PROCESAMIENTO Y ARCHIVO DOCUMENTARIO",
+    ],
+    11: [
+        "MÓDULO 1: ACTIVIDADES DE ALMACENAMIENTO",
+        "MÓDULO 2: ALMACENAMIENTO DE LOS PRODUCTOS",
+    ],
+    12: [
+        "MÓDULO 1: TÉCNICAS BÁSICAS DE CONFECCIÓN DE ARTÍCULOS DE CUERO Y MARROQUINERÍA",
+        "MÓDULO 2: ARMADO Y ACABADO DE ARTÍCULOS DE CUERO Y MARROQUINERÍA",
+    ],
+    13: [
+        "MÓDULO 1: ORGANIZACIÓN PARA EL SERVICIO HOSTELERO.",
+        "MÓDULO 2: ATENCIÓN Y GESTIÓN HOSTELERA",
+    ],
+}
+
 
 def get_db_connection():
     return mysql.connector.connect(**DB_CONFIG)
+
+
+def validar_acceso_personal():
+    usuario_configurado = os.environ.get('PANEL_PERSONAL_USUARIO')
+    clave_configurada = os.environ.get('PANEL_PERSONAL_CLAVE')
+    if not usuario_configurado or not clave_configurada:
+        return jsonify({'error': 'El acceso de personal no está configurado en el servidor.'}), 503
+
+    credenciales = request.authorization
+    if (
+        not credenciales
+        or credenciales.type.lower() != 'basic'
+        or not secrets.compare_digest(credenciales.username or '', usuario_configurado)
+        or not secrets.compare_digest(credenciales.password or '', clave_configurada)
+    ):
+        return jsonify({'error': 'Usuario o contraseña incorrectos.'}), 401
+
+    return None
 
 
 # ---------------------------------------------------------
@@ -54,6 +149,7 @@ def obtener_carreras():
         carreras = cursor.fetchall()
 
         for carrera in carreras:
+            carrera['modulos'] = MODULOS_POR_CARRERA.get(carrera['id_carrera'], [])
             cursor.execute(
                 """
                 SELECT id_turno, nombre_turno, vacantes
@@ -86,18 +182,17 @@ def crear_solicitud_inscripcion():
     nombres = str(datos.get('nombres') or '').strip()
     apellidos = str(datos.get('apellidos') or '').strip()
     correo = str(datos.get('correo') or '').strip().lower()
-    telefono = str(datos.get('telefono') or datos.get('celular') or '').strip()
+    telefono = str(datos.get('telefono') or '').strip()
+    modulo = str(datos.get('modulo') or '').strip()
 
     try:
-        id_carrera = int(
-            datos.get('id_carrera')
-            or datos.get('carrera_id')
-            or datos.get('especialidad_id')
-            or datos.get('especialidad')
-        )
-        id_turno = int(datos.get('id_turno') or datos.get('turno_id') or datos.get('turno'))
+        id_carrera = int(datos.get('id_carrera'))
+        id_turno = int(datos.get('id_turno'))
     except (TypeError, ValueError):
         return jsonify({'error': 'Selecciona una especialidad y un turno válidos.'}), 400
+
+    if modulo not in MODULOS_POR_CARRERA.get(id_carrera, []):
+        return jsonify({'error': 'Selecciona un módulo válido para la especialidad elegida.'}), 400
 
     if not nombres or len(nombres) > 100:
         return jsonify({'error': 'Ingresa nombres válidos (máximo 100 caracteres).'}), 400
@@ -137,10 +232,10 @@ def crear_solicitud_inscripcion():
                 cursor.execute(
                     """
                     INSERT INTO solicitudes_inscripcion
-                        (codigo_seguimiento, nombres, apellidos, correo, telefono, id_carrera, id_turno)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        (codigo_seguimiento, nombres, apellidos, correo, telefono, id_carrera, id_turno, modulo)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (candidato, nombres, apellidos, correo, telefono, id_carrera, id_turno)
+                    (candidato, nombres, apellidos, correo, telefono, id_carrera, id_turno, modulo)
                 )
                 codigo = candidato
                 break
@@ -169,29 +264,57 @@ def crear_solicitud_inscripcion():
             conn.close()
 
 
+@app.route('/api/solicitudes-inscripcion', methods=['GET'])
+def obtener_solicitudes_inscripcion():
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT s.codigo_seguimiento, s.nombres, s.apellidos, s.correo, s.telefono,
+                   s.modulo, s.estado, s.fecha_solicitud,
+                   c.nombre AS carrera, t.nombre_turno AS turno
+            FROM solicitudes_inscripcion s
+            JOIN carreras c ON c.id_carrera = s.id_carrera
+            JOIN secciones_turnos t ON t.id_turno = s.id_turno
+            ORDER BY s.fecha_solicitud DESC, s.id_solicitud DESC
+            """
+        )
+        return jsonify(cursor.fetchall()), 200
+
+    except mysql.connector.Error as err:
+        print("ERROR MYSQL EN GET /api/solicitudes-inscripcion:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
 # ---------------------------------------------------------
 # 2. REGISTRO DE ESTUDIANTE (RF-06, RF-07, RNF-03)
 # ---------------------------------------------------------
 @app.route('/api/registro', methods=['POST'])
 def registrar_estudiante():
     datos = request.get_json(silent=True) or {}
-    dni = str(datos.get('dni') or datos.get('documento') or '').strip()
-    correo = str(datos.get('correo') or datos.get('email') or '').strip().lower()
-    nombres = str(datos.get('nombres') or '').strip()
-    apellidos = str(datos.get('apellidos') or '').strip()
-    telefono = str(datos.get('telefono') or datos.get('celular') or '').strip()
-    password = str(datos.get('password') or datos.get('contrasena') or datos.get('contraseña') or '')
+    campos_req = ['dni', 'nombres', 'apellidos', 'correo', 'telefono', 'password']
 
-    if not all([dni, nombres, apellidos, correo, telefono, password]):
+    if not all(str(datos.get(c) or '').strip() for c in campos_req):
         return jsonify({'error': 'Todos los campos son obligatorios'}), 400
-    if not re.fullmatch(r'[0-9]{8}', dni):
-        return jsonify({'error': 'El DNI debe contener 8 dígitos.'}), 400
-    if len(correo) > 100 or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', correo):
-        return jsonify({'error': 'Ingresa un correo electrónico válido.'}), 400
-    if not re.fullmatch(r'[0-9+()\-\s]{7,20}', telefono) or sum(c.isdigit() for c in telefono) < 7:
-        return jsonify({'error': 'Ingresa un número de celular válido.'}), 400
-    if len(password) < 6:
-        return jsonify({'error': 'La contraseña debe tener al menos 6 caracteres.'}), 400
+
+    dni = str(datos['dni']).strip()
+    correo = str(datos['correo']).strip()
+    nombres = str(datos['nombres']).strip()
+    apellidos = str(datos['apellidos']).strip()
+    telefono = str(datos['telefono']).strip()
+    password = str(datos['password'])
 
     conn = None
     cursor = None
@@ -435,7 +558,7 @@ def mis_matriculas(id_estudiante):
             JOIN periodos p ON m.id_periodo = p.id_periodo
             WHERE m.id_estudiante = %s
             ORDER BY m.fecha_solicitud DESC
-            """,
+            """,    
             (id_estudiante,)
         )
 
