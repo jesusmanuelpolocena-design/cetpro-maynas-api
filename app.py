@@ -132,6 +132,14 @@ def health_check():
     return jsonify({'estado': 'ok', 'mensaje': 'API funcionando correctamente'}), 200
 
 
+@app.route('/api/personal/login', methods=['POST'])
+def login_personal():
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+    return jsonify({'mensaje': 'Acceso autorizado.'}), 200
+
+
 # ---------------------------------------------------------
 # 1. ENDPOINT PÚBLICO: Obtener catálogo de carreras (RF-02, RF-03)
 # ---------------------------------------------------------
