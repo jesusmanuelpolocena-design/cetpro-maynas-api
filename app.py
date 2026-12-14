@@ -25,9 +25,12 @@ DB_CONFIG = {
     'user': os.environ.get('DB_USER', 'root'),
     'password': os.environ.get('DB_PASSWORD', 'COMPUTO27'),
     'database': os.environ.get('DB_NAME', 'defaultdb'),
-    'ssl_disabled': False,
     'connection_timeout': 10,
 }
+
+if os.environ.get('DB_SSL_CA'):
+    DB_CONFIG['ssl_ca'] = os.environ.get('DB_SSL_CA')
+    DB_CONFIG['ssl_verify_cert'] = True
 
 MODULOS_POR_CARRERA = {
     1: [
@@ -111,6 +114,137 @@ CONFIGURACION_PUBLICA_POR_DEFECTO = {
 
 def get_db_connection():
     return mysql.connector.connect(**DB_CONFIG)
+
+
+_migracion_completada = False
+
+
+def ejecutar_migracion_esquema():
+    """Crea las tablas y columnas usadas por el panel en bases antiguas."""
+    global _migracion_completada
+    if _migracion_completada:
+        return
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS modulos_carrera (
+                id_modulo INT AUTO_INCREMENT PRIMARY KEY,
+                id_carrera INT NOT NULL,
+                nombre_modulo VARCHAR(500) NOT NULL,
+                FOREIGN KEY (id_carrera) REFERENCES carreras(id_carrera) ON DELETE CASCADE
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS docentes (
+                id_docente INT AUTO_INCREMENT PRIMARY KEY,
+                nombre VARCHAR(150) NOT NULL UNIQUE,
+                cargo VARCHAR(100) NOT NULL,
+                especialidad VARCHAR(180) NOT NULL,
+                turno VARCHAR(60) NULL,
+                activo BOOLEAN NOT NULL DEFAULT TRUE
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS configuracion_sitio (
+                id_configuracion TINYINT PRIMARY KEY,
+                fecha_inicio_matricula DATE NULL,
+                fecha_fin_matricula DATE NULL,
+                anuncio_titulo VARCHAR(120) NOT NULL DEFAULT '',
+                anuncio_contenido TEXT NOT NULL,
+                anuncio_activo BOOLEAN NOT NULL DEFAULT FALSE,
+                fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            INSERT INTO configuracion_sitio (id_configuracion, anuncio_contenido)
+            VALUES (1, '')
+            ON DUPLICATE KEY UPDATE id_configuracion = VALUES(id_configuracion)
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS solicitudes_inscripcion (
+                id_solicitud INT AUTO_INCREMENT PRIMARY KEY,
+                codigo_seguimiento VARCHAR(20) NOT NULL UNIQUE,
+                nombres VARCHAR(100) NOT NULL,
+                apellidos VARCHAR(100) NOT NULL,
+                correo VARCHAR(150) NOT NULL,
+                telefono VARCHAR(20) NOT NULL,
+                id_carrera INT NOT NULL,
+                id_turno INT NOT NULL,
+                modulo VARCHAR(500) NULL,
+                mensaje TEXT NULL,
+                estado ENUM('Recibida', 'En revisión', 'Contactado', 'Cerrada', 'Aprobada', 'Rechazada')
+                    NOT NULL DEFAULT 'Recibida',
+                fecha_solicitud TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (id_carrera) REFERENCES carreras(id_carrera),
+                FOREIGN KEY (id_turno) REFERENCES secciones_turnos(id_turno)
+            )
+        """)
+
+        def columna_existe(tabla, columna):
+            cursor.execute("""
+                SELECT 1 FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s
+            """, (tabla, columna))
+            return cursor.fetchone() is not None
+
+        if not columna_existe('secciones_turnos', 'activo'):
+            cursor.execute("""
+                ALTER TABLE secciones_turnos
+                ADD COLUMN activo BOOLEAN NOT NULL DEFAULT TRUE
+            """)
+        cursor.execute("""
+            ALTER TABLE secciones_turnos
+            MODIFY COLUMN nombre_turno VARCHAR(100) NOT NULL
+        """)
+
+        for columna, definicion in (
+            ('modalidad', "VARCHAR(50) NOT NULL DEFAULT 'Presencial'"),
+            ('certificacion', "VARCHAR(250) NOT NULL DEFAULT ''"),
+        ):
+            if not columna_existe('carreras', columna):
+                cursor.execute(f"ALTER TABLE carreras ADD COLUMN {columna} {definicion}")
+
+        if columna_existe('solicitudes_inscripcion', 'modulo') is False:
+            cursor.execute("""
+                ALTER TABLE solicitudes_inscripcion
+                ADD COLUMN modulo VARCHAR(500) NULL AFTER id_turno
+            """)
+
+        cursor.execute("""
+            ALTER TABLE solicitudes_inscripcion
+            MODIFY COLUMN estado ENUM(
+                'Recibida', 'En revisión', 'Contactado', 'Cerrada', 'Aprobada', 'Rechazada'
+            ) NOT NULL DEFAULT 'Recibida'
+        """)
+
+        conn.commit()
+        _migracion_completada = True
+        print("Migración automática del esquema completada.", flush=True)
+    except mysql.connector.Error as err:
+        if conn:
+            conn.rollback()
+        print(f"ADVERTENCIA: no se pudo ejecutar la migración automática: {err}", flush=True)
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+ejecutar_migracion_esquema()
+
+
+@app.before_request
+def intentar_migracion_antes_de_responder():
+    ejecutar_migracion_esquema()
 
 
 def validar_acceso_personal():
