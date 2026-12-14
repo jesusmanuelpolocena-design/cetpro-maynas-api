@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 import os
 import random
 import re
@@ -10,13 +10,13 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
 
-# Habilita CORS para los dominios publicados del frontend y el entorno local.
-CORS(app, origins=[
-    "https://cetpro-maynas.netlify.app",
-    "https://cetpro-maynas-frontend.vercel.app",
-    "http://localhost:5500",
-    "http://127.0.0.1:5500"
-])
+# Permite el frontend publicado y sus vistas previas sin bloquear peticiones de API.
+CORS(
+    app,
+    resources={r"/*": {"origins": "*"}},
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
+)
 
 # Configuración de conexión a MySQL (usa variables de entorno si existen)
 DB_CONFIG = {
@@ -24,7 +24,7 @@ DB_CONFIG = {
     'port': int(os.environ.get('DB_PORT', 3306)),
     'user': os.environ.get('DB_USER', 'root'),
     'password': os.environ.get('DB_PASSWORD', 'COMPUTO27'),
-    'database': os.environ.get('DB_NAME', 'cetpro_maynas'),
+    'database': os.environ.get('DB_NAME', 'defaultdb'),
     'ssl_disabled': False,
     'connection_timeout': 10,
 }
@@ -100,6 +100,14 @@ MODULOS_POR_CARRERA = {
     ],
 }
 
+CONFIGURACION_PUBLICA_POR_DEFECTO = {
+    'fecha_inicio_matricula': None,
+    'fecha_fin_matricula': None,
+    'anuncio_titulo': '',
+    'anuncio_contenido': '',
+    'anuncio_activo': False,
+}
+
 
 def get_db_connection():
     return mysql.connector.connect(**DB_CONFIG)
@@ -123,6 +131,208 @@ def validar_acceso_personal():
     return None
 
 
+def serializar_configuracion_publica(configuracion):
+    if not configuracion:
+        return CONFIGURACION_PUBLICA_POR_DEFECTO.copy()
+
+    resultado = dict(configuracion)
+    for campo in ('fecha_inicio_matricula', 'fecha_fin_matricula'):
+        if resultado.get(campo):
+            resultado[campo] = resultado[campo].isoformat()
+    resultado['anuncio_activo'] = bool(resultado.get('anuncio_activo'))
+    return resultado
+
+
+def obtener_configuracion_publica(cursor):
+    cursor.execute(
+        """
+        SELECT fecha_inicio_matricula, fecha_fin_matricula,
+               anuncio_titulo, anuncio_contenido, anuncio_activo
+        FROM configuracion_sitio
+        WHERE id_configuracion = 1
+        """
+    )
+    return serializar_configuracion_publica(cursor.fetchone())
+
+
+def validar_datos_carrera(datos):
+    if not isinstance(datos, dict):
+        return None, 'Envía los datos de la carrera en un formato válido.'
+
+    carrera = {
+        'nombre': str(datos.get('nombre') or '').strip(),
+        'ciclo': str(datos.get('ciclo') or '').strip().upper(),
+        'duracion': str(datos.get('duracion') or '').strip(),
+        'modalidad': str(datos.get('modalidad') or 'Presencial').strip(),
+        'certificacion': str(datos.get('certificacion') or '').strip(),
+        'descripcion': str(datos.get('descripcion') or '').strip(),
+        'requisitos': str(datos.get('requisitos') or '').strip(),
+        'perfil_egresado': str(datos.get('perfil_egresado') or '').strip(),
+        'estado': str(datos.get('estado') or 'publicada').strip(),
+    }
+
+    if not carrera['nombre'] or len(carrera['nombre']) > 120:
+        return None, 'El nombre de la carrera es obligatorio y admite hasta 120 caracteres.'
+    if carrera['ciclo'] not in ('TECNICO', 'AUXILIAR TECNICO'):
+        return None, 'Selecciona un ciclo válido.'
+    if not carrera['duracion'] or len(carrera['duracion']) > 50:
+        return None, 'La duración es obligatoria y admite hasta 50 caracteres.'
+    if not carrera['modalidad'] or len(carrera['modalidad']) > 50:
+        return None, 'La modalidad es obligatoria y admite hasta 50 caracteres.'
+    if len(carrera['certificacion']) > 250:
+        return None, 'La certificación admite hasta 250 caracteres.'
+    for campo in ('descripcion', 'requisitos', 'perfil_egresado'):
+        if not carrera[campo] or len(carrera[campo]) > 5000:
+            return None, 'Completa descripción, requisitos y perfil (máximo 5000 caracteres por campo).'
+    if carrera['estado'] not in ('publicada', 'inactiva'):
+        return None, 'El estado de publicación no es válido.'
+
+    modulos_recibidos = datos.get('modulos')
+    if not isinstance(modulos_recibidos, list):
+        return None, 'Los módulos deben enviarse como una lista.'
+    modulos = []
+    for modulo in modulos_recibidos:
+        nombre_modulo = str(modulo or '').strip()
+        if not nombre_modulo or len(nombre_modulo) > 500:
+            return None, 'Cada módulo debe tener nombre y admitir hasta 500 caracteres.'
+        if nombre_modulo not in modulos:
+            modulos.append(nombre_modulo)
+    if not modulos:
+        return None, 'Agrega al menos un módulo a la carrera.'
+
+    turnos_recibidos = datos.get('turnos')
+    if not isinstance(turnos_recibidos, list):
+        return None, 'Los turnos deben enviarse como una lista.'
+    turnos = []
+    nombres_turno = set()
+    for turno in turnos_recibidos:
+        if not isinstance(turno, dict):
+            return None, 'Cada turno debe incluir nombre y cantidad de vacantes.'
+        nombre_turno = str(turno.get('nombre_turno') or '').strip()
+        if not nombre_turno or len(nombre_turno) > 100:
+            return None, 'Cada turno debe tener nombre y admitir hasta 100 caracteres.'
+        valor_vacantes = turno.get('vacantes')
+        if isinstance(valor_vacantes, bool) or (
+            isinstance(valor_vacantes, float) and not valor_vacantes.is_integer()
+        ):
+            return None, 'La cantidad de vacantes de cada turno debe ser un número entero.'
+        try:
+            vacantes = int(valor_vacantes)
+        except (TypeError, ValueError):
+            return None, 'La cantidad de vacantes de cada turno debe ser un número entero.'
+        if vacantes < 0 or vacantes > 10000:
+            return None, 'Las vacantes deben estar entre 0 y 10000.'
+        clave_turno = nombre_turno.casefold()
+        if clave_turno in nombres_turno:
+            return None, 'No repitas el mismo turno en una carrera.'
+        nombres_turno.add(clave_turno)
+        turnos.append({'nombre_turno': nombre_turno, 'vacantes': vacantes})
+    if carrera['estado'] == 'publicada' and not turnos:
+        return None, 'Agrega al menos un turno antes de publicar la carrera.'
+
+    carrera['modulos'] = modulos
+    carrera['turnos'] = turnos
+    return carrera, None
+
+
+def guardar_modulos_y_turnos(cursor, id_carrera, modulos, turnos):
+    cursor.execute("DELETE FROM modulos_carrera WHERE id_carrera = %s", (id_carrera,))
+    if modulos:
+        cursor.executemany(
+            "INSERT INTO modulos_carrera (id_carrera, nombre_modulo) VALUES (%s, %s)",
+            [(id_carrera, modulo) for modulo in modulos]
+        )
+
+    cursor.execute(
+        "UPDATE secciones_turnos SET activo = FALSE WHERE id_carrera = %s",
+        (id_carrera,)
+    )
+    for turno in turnos:
+        cursor.execute(
+            """
+            SELECT id_turno
+            FROM secciones_turnos
+            WHERE id_carrera = %s AND nombre_turno = %s
+            LIMIT 1
+            """,
+            (id_carrera, turno['nombre_turno'])
+        )
+        existente = cursor.fetchone()
+        if existente:
+            cursor.execute(
+                """
+                UPDATE secciones_turnos
+                SET vacantes = %s, activo = TRUE
+                WHERE id_turno = %s
+                """,
+                (turno['vacantes'], existente['id_turno'])
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO secciones_turnos (id_carrera, nombre_turno, vacantes, activo)
+                VALUES (%s, %s, %s, TRUE)
+                """,
+                (id_carrera, turno['nombre_turno'], turno['vacantes'])
+            )
+
+
+def consultar_carreras(cursor, incluir_inactivas=False):
+    condicion = "" if incluir_inactivas else "WHERE estado = 'publicada'"
+    cursor.execute(
+        f"SELECT * FROM carreras {condicion} ORDER BY id_carrera ASC"
+    )
+    carreras = cursor.fetchall()
+    for carrera in carreras:
+        cursor.execute(
+            """
+            SELECT nombre_modulo
+            FROM modulos_carrera
+            WHERE id_carrera = %s
+            ORDER BY id_modulo ASC
+            """,
+            (carrera['id_carrera'],)
+        )
+        modulos = [fila['nombre_modulo'] for fila in cursor.fetchall()]
+        carrera['modulos'] = modulos or MODULOS_POR_CARRERA.get(carrera['id_carrera'], [])
+        if not carrera.get('modalidad'):
+            carrera['modalidad'] = 'Presencial'
+        if not carrera.get('certificacion'):
+            tipo = 'Técnico' if carrera['ciclo'] == 'TECNICO' else 'Auxiliar Técnico'
+            carrera['certificacion'] = f"Certificado de {tipo} en {carrera['nombre']}"
+        cursor.execute(
+            """
+            SELECT id_turno, nombre_turno, vacantes
+            FROM secciones_turnos
+            WHERE id_carrera = %s AND activo = TRUE
+            ORDER BY id_turno ASC
+            """,
+            (carrera['id_carrera'],)
+        )
+        carrera['turnos'] = cursor.fetchall()
+    return carreras
+
+
+def validar_datos_docente(datos):
+    if not isinstance(datos, dict):
+        return None, 'Envía los datos del docente en un formato válido.'
+    docente = {
+        'nombre': str(datos.get('nombre') or '').strip(),
+        'cargo': str(datos.get('cargo') or '').strip(),
+        'especialidad': str(datos.get('especialidad') or '').strip(),
+        'turno': str(datos.get('turno') or '').strip() or None,
+    }
+    if not docente['nombre'] or len(docente['nombre']) > 150:
+        return None, 'El nombre es obligatorio y admite hasta 150 caracteres.'
+    if not docente['cargo'] or len(docente['cargo']) > 100:
+        return None, 'El cargo es obligatorio y admite hasta 100 caracteres.'
+    if not docente['especialidad'] or len(docente['especialidad']) > 180:
+        return None, 'La especialidad es obligatoria y admite hasta 180 caracteres.'
+    if docente['turno'] and len(docente['turno']) > 60:
+        return None, 'El turno admite hasta 60 caracteres.'
+    return docente, None
+
+
 # ---------------------------------------------------------
 # 0. COMPROBACIÓN DE ESTADO DEL SERVIDOR
 # ---------------------------------------------------------
@@ -140,6 +350,92 @@ def login_personal():
     return jsonify({'mensaje': 'Acceso autorizado.'}), 200
 
 
+@app.route('/api/configuracion-publica', methods=['GET'])
+def obtener_configuracion_sitio():
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        return jsonify(obtener_configuracion_publica(cursor)), 200
+    except mysql.connector.Error as err:
+        print("ERROR MYSQL EN GET /api/configuracion-publica:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.route('/api/configuracion-publica', methods=['PUT'])
+def actualizar_configuracion_sitio():
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+
+    datos = request.get_json(silent=True) or {}
+    fecha_inicio = datos.get('fecha_inicio_matricula') or None
+    fecha_fin = datos.get('fecha_fin_matricula') or None
+    anuncio_titulo = str(datos.get('anuncio_titulo') or '').strip()
+    anuncio_contenido = str(datos.get('anuncio_contenido') or '').strip()
+    anuncio_activo = datos.get('anuncio_activo') is True
+
+    try:
+        fecha_inicio = datetime.strptime(fecha_inicio, '%Y-%m-%d').date() if fecha_inicio else None
+        fecha_fin = datetime.strptime(fecha_fin, '%Y-%m-%d').date() if fecha_fin else None
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Las fechas deben tener un formato válido.'}), 400
+
+    if fecha_inicio and fecha_fin and fecha_fin < fecha_inicio:
+        return jsonify({'error': 'La fecha de cierre no puede ser anterior a la fecha de inicio.'}), 400
+    if len(anuncio_titulo) > 120 or len(anuncio_contenido) > 2000:
+        return jsonify({'error': 'El título admite hasta 120 caracteres y el anuncio hasta 2000.'}), 400
+    if anuncio_activo and not anuncio_contenido:
+        return jsonify({'error': 'Escribe el contenido del anuncio antes de publicarlo.'}), 400
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO configuracion_sitio
+                (id_configuracion, fecha_inicio_matricula, fecha_fin_matricula,
+                 anuncio_titulo, anuncio_contenido, anuncio_activo)
+            VALUES (1, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                fecha_inicio_matricula = VALUES(fecha_inicio_matricula),
+                fecha_fin_matricula = VALUES(fecha_fin_matricula),
+                anuncio_titulo = VALUES(anuncio_titulo),
+                anuncio_contenido = VALUES(anuncio_contenido),
+                anuncio_activo = VALUES(anuncio_activo)
+            """,
+            (
+                fecha_inicio,
+                fecha_fin,
+                anuncio_titulo,
+                anuncio_contenido,
+                anuncio_activo
+            )
+        )
+        conn.commit()
+        cursor.close()
+        cursor = conn.cursor(dictionary=True)
+        return jsonify(obtener_configuracion_publica(cursor)), 200
+    except mysql.connector.Error as err:
+        if conn:
+            conn.rollback()
+        print("ERROR MYSQL EN PUT /api/configuracion-publica:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
 # ---------------------------------------------------------
 # 1. ENDPOINT PÚBLICO: Obtener catálogo de carreras (RF-02, RF-03)
 # ---------------------------------------------------------
@@ -150,30 +446,280 @@ def obtener_carreras():
     try:
         conn = get_db_connection()
         cursor = conn.cursor(dictionary=True)
-
-        cursor.execute(
-            "SELECT * FROM carreras WHERE estado = 'publicada' ORDER BY id_carrera ASC"
-        )
-        carreras = cursor.fetchall()
-
-        for carrera in carreras:
-            carrera['modulos'] = MODULOS_POR_CARRERA.get(carrera['id_carrera'], [])
-            cursor.execute(
-                """
-                SELECT id_turno, nombre_turno, vacantes
-                FROM secciones_turnos
-                WHERE id_carrera = %s
-                ORDER BY id_turno ASC
-                """,
-                (carrera['id_carrera'],)
-            )
-            carrera['turnos'] = cursor.fetchall()
-
-        return jsonify(carreras), 200
+        return jsonify(consultar_carreras(cursor)), 200
 
     except mysql.connector.Error as err:
         print("ERROR MYSQL EN /api/carreras:", repr(err), flush=True)
         return jsonify({'error': f'Error de conexión o consulta en MySQL: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.route('/api/personal/carreras', methods=['GET', 'POST'])
+def gestionar_carreras():
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+
+    if request.method == 'POST':
+        carrera, error_validacion = validar_datos_carrera(request.get_json(silent=True) or {})
+        if error_validacion:
+            return jsonify({'error': error_validacion}), 400
+
+        conn = None
+        cursor = None
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(
+                """
+                INSERT INTO carreras
+                    (nombre, ciclo, descripcion, duracion, modalidad, certificacion,
+                     requisitos, perfil_egresado, estado)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    carrera['nombre'], carrera['ciclo'], carrera['descripcion'],
+                    carrera['duracion'], carrera['modalidad'], carrera['certificacion'],
+                    carrera['requisitos'], carrera['perfil_egresado'], carrera['estado']
+                )
+            )
+            id_carrera = cursor.lastrowid
+            guardar_modulos_y_turnos(cursor, id_carrera, carrera['modulos'], carrera['turnos'])
+            conn.commit()
+            return jsonify({'mensaje': 'Carrera creada correctamente.', 'id_carrera': id_carrera}), 201
+        except mysql.connector.IntegrityError:
+            if conn:
+                conn.rollback()
+            return jsonify({'error': 'No se pudo guardar la carrera por un conflicto con los datos existentes.'}), 409
+        except mysql.connector.Error as err:
+            if conn:
+                conn.rollback()
+            print("ERROR MYSQL EN POST /api/personal/carreras:", repr(err), flush=True)
+            return jsonify({'error': f'Error de base de datos: {err}'}), 500
+        finally:
+            if cursor:
+                cursor.close()
+            if conn and conn.is_connected():
+                conn.close()
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        return jsonify(consultar_carreras(cursor, incluir_inactivas=True)), 200
+    except mysql.connector.Error as err:
+        print("ERROR MYSQL EN GET /api/personal/carreras:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.route('/api/personal/carreras/<int:id_carrera>', methods=['PUT', 'DELETE'])
+def gestionar_carrera(id_carrera):
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("SELECT id_carrera FROM carreras WHERE id_carrera = %s", (id_carrera,))
+        if not cursor.fetchone():
+            return jsonify({'error': 'No se encontró la carrera solicitada.'}), 404
+
+        if request.method == 'DELETE':
+            cursor.execute(
+                "UPDATE carreras SET estado = 'inactiva' WHERE id_carrera = %s",
+                (id_carrera,)
+            )
+            conn.commit()
+            return jsonify({'mensaje': 'Carrera retirada de la oferta pública.'}), 200
+
+        carrera, error_validacion = validar_datos_carrera(request.get_json(silent=True) or {})
+        if error_validacion:
+            return jsonify({'error': error_validacion}), 400
+        cursor.execute(
+            """
+            UPDATE carreras
+            SET nombre = %s, ciclo = %s, descripcion = %s, duracion = %s,
+                modalidad = %s, certificacion = %s, requisitos = %s,
+                perfil_egresado = %s, estado = %s
+            WHERE id_carrera = %s
+            """,
+            (
+                carrera['nombre'], carrera['ciclo'], carrera['descripcion'],
+                carrera['duracion'], carrera['modalidad'], carrera['certificacion'],
+                carrera['requisitos'], carrera['perfil_egresado'],
+                carrera['estado'], id_carrera
+            )
+        )
+        guardar_modulos_y_turnos(cursor, id_carrera, carrera['modulos'], carrera['turnos'])
+        conn.commit()
+        return jsonify({'mensaje': 'Carrera actualizada correctamente.'}), 200
+    except mysql.connector.IntegrityError:
+        if conn:
+            conn.rollback()
+        return jsonify({'error': 'No se pudo guardar la carrera por un conflicto con los datos existentes.'}), 409
+    except mysql.connector.Error as err:
+        if conn:
+            conn.rollback()
+        print("ERROR MYSQL EN /api/personal/carreras/<id>:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.route('/api/docentes', methods=['GET'])
+def obtener_docentes():
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT id_docente, nombre, cargo, especialidad, turno
+            FROM docentes
+            WHERE activo = TRUE
+            ORDER BY
+                CASE WHEN LOWER(especialidad) = 'director' THEN 0 ELSE 1 END,
+                FIELD(turno, 'Mañana', 'Tarde', 'Noche'), nombre
+            """
+        )
+        return jsonify(cursor.fetchall()), 200
+    except mysql.connector.Error as err:
+        print("ERROR MYSQL EN GET /api/docentes:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.route('/api/personal/docentes', methods=['GET', 'POST'])
+def gestionar_docentes():
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+
+    if request.method == 'POST':
+        docente, error_validacion = validar_datos_docente(request.get_json(silent=True) or {})
+        if error_validacion:
+            return jsonify({'error': error_validacion}), 400
+        conn = None
+        cursor = None
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO docentes (nombre, cargo, especialidad, turno, activo)
+                VALUES (%s, %s, %s, %s, TRUE)
+                """,
+                (docente['nombre'], docente['cargo'], docente['especialidad'], docente['turno'])
+            )
+            id_docente = cursor.lastrowid
+            conn.commit()
+            return jsonify({'mensaje': 'Docente agregado correctamente.', 'id_docente': id_docente}), 201
+        except mysql.connector.IntegrityError:
+            if conn:
+                conn.rollback()
+            return jsonify({'error': 'Ya existe una persona registrada con ese nombre.'}), 409
+        except mysql.connector.Error as err:
+            if conn:
+                conn.rollback()
+            print("ERROR MYSQL EN POST /api/personal/docentes:", repr(err), flush=True)
+            return jsonify({'error': f'Error de base de datos: {err}'}), 500
+        finally:
+            if cursor:
+                cursor.close()
+            if conn and conn.is_connected():
+                conn.close()
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT id_docente, nombre, cargo, especialidad, turno, activo
+            FROM docentes
+            ORDER BY nombre
+            """
+        )
+        return jsonify(cursor.fetchall()), 200
+    except mysql.connector.Error as err:
+        print("ERROR MYSQL EN GET /api/personal/docentes:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.route('/api/personal/docentes/<int:id_docente>', methods=['PUT', 'DELETE'])
+def gestionar_docente(id_docente):
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("SELECT id_docente FROM docentes WHERE id_docente = %s", (id_docente,))
+        if not cursor.fetchone():
+            return jsonify({'error': 'No se encontró el docente solicitado.'}), 404
+
+        if request.method == 'DELETE':
+            cursor.execute("UPDATE docentes SET activo = FALSE WHERE id_docente = %s", (id_docente,))
+            conn.commit()
+            return jsonify({'mensaje': 'Docente retirado de la plana pública.'}), 200
+
+        datos = request.get_json(silent=True) or {}
+        docente, error_validacion = validar_datos_docente(datos)
+        if error_validacion:
+            return jsonify({'error': error_validacion}), 400
+        activo = datos.get('activo') is True
+        cursor.execute(
+            """
+            UPDATE docentes
+            SET nombre = %s, cargo = %s, especialidad = %s, turno = %s, activo = %s
+            WHERE id_docente = %s
+            """,
+            (
+                docente['nombre'], docente['cargo'], docente['especialidad'],
+                docente['turno'], activo, id_docente
+            )
+        )
+        conn.commit()
+        return jsonify({'mensaje': 'Docente actualizado correctamente.'}), 200
+    except mysql.connector.IntegrityError:
+        if conn:
+            conn.rollback()
+        return jsonify({'error': 'Ya existe una persona registrada con ese nombre.'}), 409
+    except mysql.connector.Error as err:
+        if conn:
+            conn.rollback()
+        print("ERROR MYSQL EN /api/personal/docentes/<id>:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
     finally:
         if cursor:
             cursor.close()
@@ -199,9 +745,6 @@ def crear_solicitud_inscripcion():
     except (TypeError, ValueError):
         return jsonify({'error': 'Selecciona una especialidad y un turno válidos.'}), 400
 
-    if modulo not in MODULOS_POR_CARRERA.get(id_carrera, []):
-        return jsonify({'error': 'Selecciona un módulo válido para la especialidad elegida.'}), 400
-
     if not nombres or len(nombres) > 100:
         return jsonify({'error': 'Ingresa nombres válidos (máximo 100 caracteres).'}), 400
     if not apellidos or len(apellidos) > 100:
@@ -218,11 +761,36 @@ def crear_solicitud_inscripcion():
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             """
+            SELECT nombre_modulo
+            FROM modulos_carrera
+            WHERE id_carrera = %s
+            ORDER BY id_modulo ASC
+            """,
+            (id_carrera,)
+        )
+        modulos_disponibles = [fila['nombre_modulo'] for fila in cursor.fetchall()]
+        if not modulos_disponibles:
+            modulos_disponibles = MODULOS_POR_CARRERA.get(id_carrera, [])
+        if modulo not in modulos_disponibles:
+            return jsonify({'error': 'Selecciona un módulo válido para la especialidad elegida.'}), 400
+
+        configuracion = obtener_configuracion_publica(cursor)
+        hoy = date.today().isoformat()
+        fecha_inicio = configuracion['fecha_inicio_matricula']
+        fecha_fin = configuracion['fecha_fin_matricula']
+        if fecha_inicio and hoy < fecha_inicio:
+            return jsonify({'error': f'Las inscripciones abrirán el {fecha_inicio}.'}), 409
+        if fecha_fin and hoy > fecha_fin:
+            return jsonify({'error': 'El periodo de inscripción ya finalizó.'}), 409
+
+        cursor.execute(
+            """
             SELECT s.vacantes
             FROM carreras c
             JOIN secciones_turnos s ON s.id_carrera = c.id_carrera
             WHERE c.id_carrera = %s
               AND s.id_turno = %s
+              AND s.activo = TRUE
               AND c.estado = 'publicada'
             """,
             (id_carrera, id_turno)
@@ -286,7 +854,7 @@ def obtener_solicitudes_inscripcion():
         cursor.execute(
             """
             SELECT s.codigo_seguimiento, s.nombres, s.apellidos, s.correo, s.telefono,
-                   s.modulo, s.estado, s.fecha_solicitud,
+                   s.id_solicitud, s.modulo, s.estado, s.fecha_solicitud,
                    c.nombre AS carrera, t.nombre_turno AS turno
             FROM solicitudes_inscripcion s
             JOIN carreras c ON c.id_carrera = s.id_carrera
@@ -298,6 +866,59 @@ def obtener_solicitudes_inscripcion():
 
     except mysql.connector.Error as err:
         print("ERROR MYSQL EN GET /api/solicitudes-inscripcion:", repr(err), flush=True)
+        return jsonify({'error': f'Error de base de datos: {err}'}), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.route('/api/solicitudes-inscripcion/<int:id_solicitud>/estado', methods=['PATCH'])
+def actualizar_estado_solicitud_inscripcion(id_solicitud):
+    error_acceso = validar_acceso_personal()
+    if error_acceso:
+        return error_acceso
+
+    datos = request.get_json(silent=True) or {}
+    nuevo_estado = datos.get('estado')
+    if nuevo_estado not in ('Aprobada', 'Rechazada'):
+        return jsonify({'error': 'El estado debe ser Aprobada o Rechazada.'}), 400
+
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT estado
+            FROM solicitudes_inscripcion
+            WHERE id_solicitud = %s
+            FOR UPDATE
+            """,
+            (id_solicitud,)
+        )
+        solicitud = cursor.fetchone()
+        if not solicitud:
+            return jsonify({'error': 'No se encontró la solicitud.'}), 404
+        if solicitud['estado'] in ('Aprobada', 'Rechazada', 'Cerrada'):
+            return jsonify({'error': 'Esta solicitud ya fue resuelta.'}), 409
+
+        cursor.execute(
+            """
+            UPDATE solicitudes_inscripcion
+            SET estado = %s
+            WHERE id_solicitud = %s
+            """,
+            (nuevo_estado, id_solicitud)
+        )
+        conn.commit()
+        return jsonify({'mensaje': f'Solicitud {nuevo_estado.lower()} correctamente.', 'estado': nuevo_estado}), 200
+    except mysql.connector.Error as err:
+        if conn:
+            conn.rollback()
+        print("ERROR MYSQL EN PATCH /api/solicitudes-inscripcion:", repr(err), flush=True)
         return jsonify({'error': f'Error de base de datos: {err}'}), 500
     finally:
         if cursor:
@@ -448,7 +1069,7 @@ def crear_matricula():
             """
             SELECT vacantes
             FROM secciones_turnos
-            WHERE id_turno = %s AND id_carrera = %s
+            WHERE id_turno = %s AND id_carrera = %s AND activo = TRUE
             FOR UPDATE
             """,
             (id_turno, id_carrera)
@@ -519,13 +1140,13 @@ def crear_matricula():
             """
             UPDATE secciones_turnos
             SET vacantes = vacantes - 1
-            WHERE id_turno = %s AND id_carrera = %s AND vacantes > 0
+            WHERE id_turno = %s AND id_carrera = %s AND activo = TRUE AND vacantes > 0
             """,
             (id_turno, id_carrera)
         )
-        if cursor.rowcount == 0:
+        if cursor.rowcount != 1:
             conn.rollback()
-            return jsonify({'error': 'No se pudo reservar la vacante; intente nuevamente.'}), 409
+            return jsonify({'error': 'El turno o sus vacantes ya no están disponibles.'}), 409
 
         conn.commit()
         return jsonify({
