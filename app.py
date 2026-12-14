@@ -123,7 +123,7 @@ def ejecutar_migracion_esquema():
     """Crea las tablas y columnas usadas por el panel en bases antiguas."""
     global _migracion_completada
     if _migracion_completada:
-        return
+        return None
 
     conn = None
     cursor = None
@@ -228,10 +228,12 @@ def ejecutar_migracion_esquema():
         conn.commit()
         _migracion_completada = True
         print("Migración automática del esquema completada.", flush=True)
+        return None
     except mysql.connector.Error as err:
         if conn:
             conn.rollback()
         print(f"ADVERTENCIA: no se pudo ejecutar la migración automática: {err}", flush=True)
+        return str(err)
     finally:
         if cursor:
             cursor.close()
@@ -418,31 +420,49 @@ def consultar_carreras(cursor, incluir_inactivas=False):
     )
     carreras = cursor.fetchall()
     for carrera in carreras:
-        cursor.execute(
-            """
-            SELECT nombre_modulo
-            FROM modulos_carrera
-            WHERE id_carrera = %s
-            ORDER BY id_modulo ASC
-            """,
-            (carrera['id_carrera'],)
-        )
-        modulos = [fila['nombre_modulo'] for fila in cursor.fetchall()]
+        try:
+            cursor.execute(
+                """
+                SELECT nombre_modulo
+                FROM modulos_carrera
+                WHERE id_carrera = %s
+                ORDER BY id_modulo ASC
+                """,
+                (carrera['id_carrera'],)
+            )
+            modulos = [fila['nombre_modulo'] for fila in cursor.fetchall()]
+        except mysql.connector.Error as err:
+            if err.errno != 1146:
+                raise
+            modulos = []
         carrera['modulos'] = modulos or MODULOS_POR_CARRERA.get(carrera['id_carrera'], [])
         if not carrera.get('modalidad'):
             carrera['modalidad'] = 'Presencial'
         if not carrera.get('certificacion'):
             tipo = 'Técnico' if carrera['ciclo'] == 'TECNICO' else 'Auxiliar Técnico'
             carrera['certificacion'] = f"Certificado de {tipo} en {carrera['nombre']}"
-        cursor.execute(
-            """
-            SELECT id_turno, nombre_turno, vacantes
-            FROM secciones_turnos
-            WHERE id_carrera = %s AND activo = TRUE
-            ORDER BY id_turno ASC
-            """,
-            (carrera['id_carrera'],)
-        )
+        try:
+            cursor.execute(
+                """
+                SELECT id_turno, nombre_turno, vacantes
+                FROM secciones_turnos
+                WHERE id_carrera = %s AND activo = TRUE
+                ORDER BY id_turno ASC
+                """,
+                (carrera['id_carrera'],)
+            )
+        except mysql.connector.Error as err:
+            if err.errno != 1054:
+                raise
+            cursor.execute(
+                """
+                SELECT id_turno, nombre_turno, vacantes
+                FROM secciones_turnos
+                WHERE id_carrera = %s
+                ORDER BY id_turno ASC
+                """,
+                (carrera['id_carrera'],)
+            )
         carrera['turnos'] = cursor.fetchall()
     return carreras
 
@@ -474,6 +494,50 @@ def validar_datos_docente(datos):
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({'estado': 'ok', 'mensaje': 'API funcionando correctamente'}), 200
+
+
+@app.route('/api/diagnostico-base-datos', methods=['GET'])
+def diagnostico_base_datos():
+    error_migracion = ejecutar_migracion_esquema()
+    conn = None
+    cursor = None
+    tablas = []
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT TABLE_NAME
+            FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME IN (
+                  'carreras', 'secciones_turnos', 'modulos_carrera',
+                  'docentes', 'configuracion_sitio', 'solicitudes_inscripcion'
+              )
+            ORDER BY TABLE_NAME
+        """)
+        tablas = [fila[0] for fila in cursor.fetchall()]
+        faltantes = sorted(set([
+            'carreras', 'secciones_turnos', 'modulos_carrera',
+            'docentes', 'configuracion_sitio', 'solicitudes_inscripcion'
+        ]) - set(tablas))
+        return jsonify({
+            'conexion': 'ok',
+            'tablas_encontradas': tablas,
+            'tablas_faltantes': faltantes,
+            'migracion': 'completada' if not error_migracion else 'fallida',
+            'detalle_migracion': error_migracion,
+        }), 200
+    except mysql.connector.Error as err:
+        return jsonify({
+            'conexion': 'fallida',
+            'migracion': 'fallida',
+            'detalle_migracion': str(err),
+        }), 500
+    finally:
+        if cursor:
+            cursor.close()
+        if conn and conn.is_connected():
+            conn.close()
 
 
 @app.route('/api/personal/login', methods=['POST'])
